@@ -3,7 +3,7 @@ import os
 import sqlite3
 import json
 
-DB_PATH = os.path.join(os.path.dirname(__file__),"expenses.db")
+DB_PATH = "/tmp/expenses.db"
 
 CATEGORIES_PATH = os.path.join(os.path.dirname(__file__),"categories.json")
 
