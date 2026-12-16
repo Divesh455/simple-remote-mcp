@@ -1,17 +1,25 @@
+
 from fastmcp import FastMCP
 import os
-import sqlite3
 import json
+import tempfile
+import aiosqlite
 
-DB_PATH = "/tmp/expenses.db"
+# Temporary database location
+TEMP_DIR = tempfile.gettempdir()
+DB_PATH = os.path.join(TEMP_DIR, "expenses.db")
 
-CATEGORIES_PATH = os.path.join(os.path.dirname(__file__),"categories.json")
+CATEGORIES_PATH = os.path.join(
+    os.path.dirname(__file__), "categories.json"
+)
 
-mcp = FastMCP(name="ExpensesTracker")
+mcp = FastMCP(name="ExpenseTracker")
 
-def init_db():
-    with sqlite3.connect(DB_PATH) as c:
-        c.execute("""
+
+# Database initialization
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS expenses(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 date TEXT NOT NULL,
@@ -21,58 +29,146 @@ def init_db():
                 note TEXT DEFAULT ''
             )
         """)
+        await db.commit()
 
-init_db()
+    print(f"Database initialized: {DB_PATH}")
+
+
+# Initialize database during server startup
+@mcp.tool
+async def add_expense(
+    date,
+    amount,
+    category,
+    subcategory="",
+    note=""
+):
+    """Add a new expense entry."""
+
+    try:
+        await init_db()
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("""
+                INSERT INTO expenses
+                (date, amount, category, subcategory, note)
+                VALUES (?, ?, ?, ?, ?)
+            """, (date, amount, category, subcategory, note)) as cur:
+
+                expense_id = cur.lastrowid
+
+            await db.commit()
+
+        return {
+            "status": "success",
+            "id": expense_id,
+            "message": "Expense added successfully"
+        }
+
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": str(e)
+        }
+
 
 @mcp.tool
-def add_expense(date,amount,category,subcategory = "",note=""):
-    '''Add a new expense entry to the database.'''
-    with sqlite3.connect(DB_PATH) as c:
-        cur = c.execute("INSERT INTO expenses(date,amount,category,subcategory,note) VALUES (?,?,?,?,?)",(date,amount,category,subcategory,note))
-        return {"status":"ok","id":cur.lastrowid}
+async def list_expenses(start_date, end_date):
+    """List expenses within an inclusive date range."""
+
+    try:
+        await init_db()
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute("""
+                SELECT id, date, amount, category,
+                       subcategory, note
+                FROM expenses
+                WHERE date BETWEEN ? AND ?
+                ORDER BY date DESC, id DESC
+            """, (start_date, end_date)) as cur:
+
+                rows = await cur.fetchall()
+                columns = [d[0] for d in cur.description]
+
+        return [dict(zip(columns, row)) for row in rows]
+
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 @mcp.tool
-def list_expense(start_date,end_date):
-    '''List expense entries within an inclusive date raange.'''
-    with sqlite3.connect(DB_PATH) as c:
-        cur = c.execute("""
-                        SELECT id, date, amount, category, subcategory, note FROM expenses WHERE date BETWEEN ? AND ? ORDER by id ASC
-                        """,(start_date,end_date))
-        cols = [d[0] for d in cur.description]
-        return [dict(zip(cols,r)) for r in cur.fetchall()]
+async def summarize(start_date, end_date, category=None):
+    """Summarize expenses by category."""
 
-@mcp.tool
-def summarize(start_date, end_date, category=None):
-    '''Summarize expenses by category within an inclusive date range.'''
-    with sqlite3.connect(DB_PATH) as c:
-        query = (
-            """
-            SELECT category, SUM(amount) AS total_amount
+    try:
+        await init_db()
+
+        query = """
+            SELECT category,
+                   SUM(amount) AS total_amount,
+                   COUNT(*) AS count
             FROM expenses
             WHERE date BETWEEN ? AND ?
-            """
-        )
+        """
+
         params = [start_date, end_date]
 
         if category:
             query += " AND category = ?"
             params.append(category)
 
-        query += " GROUP BY category ORDER BY category ASC"
+        query += " GROUP BY category ORDER BY total_amount DESC"
 
-        cur = c.execute(query, params)
-        cols = [d[0] for d in cur.description]
-        return [dict(zip(cols, r)) for r in cur.fetchall()]
-    
-@mcp.resource("expense://categories",mime_type= "application/json")
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(query, params) as cur:
+                rows = await cur.fetchall()
+
+                return [
+                    {
+                        "category": row[0],
+                        "total_amount": row[1],
+                        "count": row[2]
+                    }
+                    for row in rows
+                ]
+
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+
+@mcp.resource(
+    "expense://categories",
+    mime_type="application/json"
+)
 def categories():
-    with open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
-        data = json.load(f)
 
-    return json.dumps(data)
+    default_categories = {
+        "categories": [
+            "Food & Dining",
+            "Transportation",
+            "Shopping",
+            "Entertainment",
+            "Bills & Utilities",
+            "Healthcare",
+            "Travel",
+            "Education",
+            "Business",
+            "Other"
+        ]
+    }
 
-    
+    try:
+        with open(CATEGORIES_PATH, "r", encoding="utf-8") as f:
+            return f.read()
 
-# Start the server
+    except FileNotFoundError:
+        return json.dumps(default_categories)
+
+
 if __name__ == "__main__":
-    mcp.run(transport="http", host="0.0.0.0", port=8000)
+    mcp.run(
+        transport="http",
+        host="0.0.0.0",
+        port=8000
+    )
